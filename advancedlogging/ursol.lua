@@ -175,9 +175,9 @@ local function GroupChannel()
     return nil
 end
 
--- Detects which UnitPosition is active. ClassicAPI returns posY, posX, posZ,
--- instanceID; SuperWoW returns x, y, z. When both DLLs are loaded the last one
--- to register wins, so the shape is checked at runtime.
+-- Detects which UnitPosition is active. ClassicAPI returns four values
+-- (including mapID); SuperWoW returns x, y, z. When both DLLs are loaded the
+-- last one to register wins, so the shape is checked at runtime.
 function Ursol:DetectPositionApi()
     if not UnitPosition then
         self.positionApi = "none"
@@ -200,6 +200,10 @@ function Ursol:Position(unit)
     local ok, a, b, c, d = pcall(UnitPosition, unit)
     if not ok or not a then return nil end
     if self.positionApi == "classicapi" then
+        -- 1.24.0 fixed UnitPosition to return x, y instead of y, x.
+        -- Builds without a usable version retain the legacy order.
+        local version = tonumber(CLASSIC_API_VERSION)
+        if version and version >= 12400 then return a, b, c, d end
         return b, a, c, d
     end
     return a, b, c, nil

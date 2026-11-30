@@ -92,6 +92,25 @@ assert(snapshot.powerType == 1 and snapshot.power == 55 and snapshot.maxPower ==
 assert(snapshot.x == 2 and snapshot.y == 1 and snapshot.z == 3 and snapshot.map == 4,
     "snapshot must include normalized ClassicAPI coordinates")
 
+-- The coordinate-order fix first shipped in ClassicAPI 1.24.0. Keep the
+-- unversioned fallback above, and cover both sides of the release boundary.
+local versions = {12309, "12309", 12400, "12400", 12402, 20000, "unknown"}
+for _, version in ipairs(versions) do
+    CLASSIC_API_VERSION = version
+    ChronicleUrsol:DetectCaps()
+    local fixedOrder = tonumber(version) and tonumber(version) >= 12400
+    local expectedX, expectedY = 2, 1
+    if fixedOrder then expectedX, expectedY = 1, 2 end
+    x, y, z, mapId = ChronicleUrsol:Position("player")
+    assert(x == expectedX and y == expectedY and z == 3 and mapId == 4,
+        "ClassicAPI coordinate order must match version " .. version)
+    snapshot = ChronicleUrsol:Snapshot("0xF130000000000001", "player")
+    assert(snapshot.x == expectedX and snapshot.y == expectedY and snapshot.z == 3 and snapshot.map == 4,
+        "snapshot coordinate order must match ClassicAPI version " .. version)
+end
+
+-- SuperWoW may own UnitPosition even with a new ClassicAPI loaded.
+CLASSIC_API_VERSION = 12400
 UnitPosition = function() return 5, 6, 7 end
 ChronicleUrsol:DetectCaps()
 assert(ChronicleUrsol.positionApi == "superwow", "three-value UnitPosition must be detected as SuperWoW")
