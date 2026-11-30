@@ -83,6 +83,9 @@ Notes:
   unless positions are enabled.
 - SuperWoW positions are limited to friendly units. Hostile coordinates can be
   empty even when their health and power are available.
+- ClassicAPI coordinates are normalized to world X, Y: versions before 1.24.0
+  return Y, X and are swapped; 1.24.0+ returns X, Y directly. Builds without a
+  usable `CLASSIC_API_VERSION` keep the legacy swap. SuperWoW order is unchanged.
 - ClassicAPI supplies the per-unit `mapId`. Without it, SuperWoW coordinates can
   still be logged, but `mapId` is empty unless the current map was identified
   separately through ClassicAPI `GetInstanceInfo`.
