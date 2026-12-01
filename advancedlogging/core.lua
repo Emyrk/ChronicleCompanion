@@ -297,7 +297,7 @@ function ChronicleLog:GenerateHeader()
     -- Addon versions
     local addonVersion = GetAddOnMetadata("ChronicleCompanion", "Version") or ""
     local superWowVersion = SUPERWOW_VERSION or ""
-    local namPowerVersion = NAMPOWER_VERSION or ""
+    local namPowerVersion = Chronicle_NampowerVersion()
     
     local xp3Version = ""
     

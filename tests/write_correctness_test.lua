@@ -91,4 +91,27 @@ ChronicleLog:WriteZoneInfo(true)
 assert(ChronicleLog.buffer[1] == "1002000|ZONE_INFO|Zul'Gurub||1|raid|0|309",
     "ZONE_INFO must append the ClassicAPI mapId")
 
+-- The header must query Nampower's API, not the absent legacy version global.
+UnitExists = function() return true, "player-guid" end
+GetRealmName = function() return "Realm" end
+GetAddOnMetadata = function() return "1.3" end
+GetCVar = function() return "200" end
+time = function() return 0 end
+date = function() return "fixed-time" end
+SUPERWOW_VERSION = "2.2"
+NAMPOWER_VERSION = nil
+GetNampowerVersion = function() return 4, 6, 1 end
+local function assertHeaderVersion(version)
+    local expected = "HEADER|player-guid|Realm|Zul'Gurub|1.3|2.2|" .. version
+        .. "||1.12.1|5875||fixed-time|fixed-time|200||"
+    assert(ChronicleLog:GenerateHeader() == expected,
+        "Header must preserve field positions and report the Nampower API version")
+end
+assertHeaderVersion("4.6.1")
+NAMPOWER_VERSION = "stale-version"
+assertHeaderVersion("4.6.1")
+GetNampowerVersion = nil
+NAMPOWER_VERSION = nil
+assertHeaderVersion("")
+
 print("write correctness tests passed")
