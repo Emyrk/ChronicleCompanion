@@ -1,3 +1,6 @@
+-- A second installed copy must not replace globals or register more handlers.
+if ChronicleCompanionLoaded then return end
+
 -- Fix the global gmatch function for older Lua versions
 
 cstrjoin = string.join or function(delim, ...)

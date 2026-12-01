@@ -1,3 +1,6 @@
+-- A second installed copy must not replace globals or register more handlers.
+if ChronicleCompanionLoaded then return end
+
 -- =============================================================================
 -- ChronicleLog - Event-driven combat logging system
 -- =============================================================================
