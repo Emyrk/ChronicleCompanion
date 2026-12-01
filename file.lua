@@ -1,3 +1,6 @@
+-- A second installed copy must not replace globals or register more handlers.
+if ChronicleCompanionLoaded then return end
+
 -- File I/O abstraction for ChronicleCompanion
 -- Wraps Nampower's CustomData file APIs (WriteCustomFile, ReadCustomFile, CustomFileExists)
 

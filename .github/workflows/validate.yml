@@ -24,6 +24,8 @@ jobs:
       - run: 'npm run check --prefix tools/write-arity'
       - name: Build Lua 5.0.3
         run: 'tools/install_lua_5_0_3.sh "$RUNNER_TEMP/lua-5.0.3"'
+      - name: Run duplicate load tests
+        run: '"$RUNNER_TEMP/lua-5.0.3/bin/lua" tests/duplicate_load_test.lua'
       - name: Run raid composition tests
         run: '"$RUNNER_TEMP/lua-5.0.3/bin/lua" tests/raid_composition_test.lua'
       - name: Run Ursol client tests

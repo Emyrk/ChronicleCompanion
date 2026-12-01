@@ -1,3 +1,6 @@
+-- A second installed copy must not replace globals or register more handlers.
+if ChronicleCompanionLoaded then return end
+
 -- Optional trays for the ChronicleLog options panel. Load after ursol/sidekick.
 -- WoW 1.12 scripts use the global `this`; keep transport/state in sidekick.lua.
 local UI = {}

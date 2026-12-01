@@ -1,3 +1,6 @@
+-- A second installed copy must not replace globals or register more handlers.
+if ChronicleCompanionLoaded then return end
+
 -- Helpful to check out some events
 -- local f = CreateFrame("Frame")
 

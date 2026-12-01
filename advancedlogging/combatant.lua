@@ -1,3 +1,6 @@
+-- A second installed copy must not replace globals or register more handlers.
+if ChronicleCompanionLoaded then return end
+
 -- =============================================================================
 -- ChronicleLog Combatant - Player-specific info (gear, talents, guild)
 -- =============================================================================
