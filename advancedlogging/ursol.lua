@@ -977,9 +977,203 @@ function Ursol:QueryThreat()
         queryLimit = limit
         queryText = "limit=" .. limit
     end
+    self.querying = true
     SendAddonMessage(UDTS_TM, queryText, channel)
+    self.querying = nil
     if not self.threatServer then
         self.threatUnanswered = self.threatUnanswered + 1
+    end
+end
+
+-- =============================================================================
+-- Threat debug capture: /chronicle threatdebug [probe]
+-- Temporary, opt-in. For DEBUG_SECONDS it sends threat requests with
+-- different limits once per second (in a group, targeting an attackable mob)
+-- and records every addon message received and every threat request sent by
+-- any addon, raw, into CustomData\Chronicle_ThreatDebug_<Name>.txt.
+-- Goal: find out why the server answers never have more than 10 players
+-- (server cap? messages split in several parts?).
+-- =============================================================================
+
+local DEBUG_SECONDS = 30
+local DEBUG_MAX_BYTES = 1024 * 1024 -- bound retained raw addon traffic per capture
+local DEBUG_LIMITS = { 40, 5, 20, 11, 40, 10 }
+-- "probe": also a few guesses at a paging parameter (one each, in turn)
+local DEBUG_PROBES = { "limit=40;offset=10", "limit=40 offset=10", "limit=40&offset=10",
+    "offset=10", "limit=40;page=2", "start=10" }
+
+local function DebugEscape(text)
+    text = string.gsub(tostring(text or ""), "\\", "\\\\")
+    text = string.gsub(text, "\r", "\\r")
+    text = string.gsub(text, "\t", "\\t")
+    text = string.gsub(text, "\n", "\\n")
+    return text
+end
+
+function Ursol:DebugLine(text)
+    local d = self.debug
+    if not d then return end
+    local t = math.floor((GetTime() - d.start) * 1000)
+    local line = t .. "\t" .. text
+    if d.bytes + strlen(line) + 1 > DEBUG_MAX_BYTES then
+        self:ThreatDebugStop()
+        Chronicle:Print("Threat debug stopped at the 1 MiB capture limit.")
+        return false
+    end
+    d.bytes = d.bytes + strlen(line) + 1
+    table.insert(d.lines, line)
+    return true
+end
+
+function Ursol:HookSendForDebug()
+    if self.debugSendWrapper or not SendAddonMessage then return end
+    local original = SendAddonMessage
+    local wrapper
+    wrapper = function(prefix, text, channel, target)
+        if Ursol.debug and prefix and strfind(prefix, "^TWT_UDTS") then
+            local who = "other addon"
+            if Ursol.debug.sending then who = "chronicle-debug"
+            elseif Ursol.querying then who = "chronicle" end
+            Ursol:DebugLine("SEND\t" .. DebugEscape(prefix) .. "\t" .. DebugEscape(channel)
+                .. "\t" .. DebugEscape(text) .. "\t" .. who)
+        end
+        return original(prefix, text, channel, target)
+    end
+    self.debugSendOriginal, self.debugSendWrapper = original, wrapper
+    SendAddonMessage = wrapper
+end
+
+function Ursol:ThreatDebugStart(probe)
+    if self.debug then
+        Chronicle:Print("Threat debug already running, /chronicle threatdebug stop to end it.")
+        return
+    end
+    if not WriteCustomFile or not ChronicleFile or not ChronicleFile.AppendToFile then
+        Chronicle:Print("Threat debug needs Nampower WriteCustomFile; capture not started.")
+        return
+    end
+    local name = UnitName("player") or "Unknown"
+    self.debug = {
+        start = GetTime(), lines = {}, bytes = 0, nextSend = 0, sends = 0, probe = probe,
+        file = "Chronicle_ThreatDebug_" .. name .. ".txt",
+        answers = 0, maxEntries = 0, maxLen = 0, followups = 0, lastAnswer = nil,
+    }
+    self:HookSendForDebug()
+    local d = self.debug
+    table.insert(d.lines, "=== Chronicle threat debug " .. date("%Y-%m-%d %H:%M:%S")
+        .. " | " .. (GetRealZoneText() or "") .. " | group=" .. tostring(GroupChannel())
+        .. " | probe=" .. tostring(probe and true or false))
+    table.insert(d.lines, "# ms\tRECV\tprefix\tchannel\tsender\tlength\tentries\tmessage"
+        .. "  /  ms\tSEND\tprefix\tchannel\tmessage\twho")
+    if not d.frame then
+        d.frame = self.debugFrame or CreateFrame("Frame")
+        self.debugFrame = d.frame
+    end
+    d.frame:RegisterEvent("CHAT_MSG_ADDON")
+    d.frame:SetScript("OnEvent", function()
+        Ursol:DebugReceive(arg1, arg2, arg3, arg4)
+    end)
+    d.frame:SetScript("OnUpdate", function()
+        Ursol:DebugTick()
+    end)
+    Chronicle:Print("Threat debug: recording for " .. DEBUG_SECONDS .. " s. Stay in a group fight and target the mob."
+        .. " Dump: CustomData\\" .. d.file)
+    Chronicle:Print("Privacy: captures ALL received addon messages, including unrelated/private payloads. "
+        .. "Appends to a local file with no automatic deletion; inspect before sharing and delete manually.")
+    if not GroupChannel() then
+        Chronicle:Print("|cffff6060Not in a group: the server only answers threat requests sent to the raid/party.|r")
+    end
+end
+
+function Ursol:DebugReceive(prefix, message, channel, sender)
+    local d = self.debug
+    if not d or not message then return end
+    local now = GetTime()
+    local len = strlen(message)
+    local entries = ""
+    local _, e = strfind(message, THREAT_API, 1, true)
+    if e then
+        local threatPart = strsub(message, e + 1)
+        local split = strfind(threatPart, "#", 1, true)
+        if split then threatPart = strsub(threatPart, 1, split - 1) end
+        local _, n = string.gsub(threatPart, "[^;]+", "")
+        entries = n
+        d.answers = d.answers + 1
+        if n > d.maxEntries then d.maxEntries = n end
+        if len > d.maxLen then d.maxLen = len end
+        d.lastAnswer = { time = now, prefix = prefix, sender = sender }
+    elseif d.lastAnswer and d.lastAnswer.prefix == prefix and d.lastAnswer.sender == sender
+        and (now - d.lastAnswer.time) < 0.5 then
+        -- same prefix / sender right after an answer, without "TWTv4=": a second part?
+        entries = "FOLLOWUP?"
+        d.followups = d.followups + 1
+    end
+    self:DebugLine("RECV\t" .. DebugEscape(prefix) .. "\t" .. DebugEscape(channel) .. "\t" .. DebugEscape(sender)
+        .. "\t" .. len .. "\t" .. entries .. "\t" .. DebugEscape(message))
+end
+
+function Ursol:DebugTick()
+    local d = self.debug
+    if not d then return end
+    local now = GetTime()
+    if now - d.start >= DEBUG_SECONDS then
+        self:ThreatDebugStop()
+        return
+    end
+    if now < d.nextSend then return end
+    d.nextSend = now + 1
+    local channel = GroupChannel()
+    if not channel or not SendAddonMessage then return end
+    if not UnitExists("target") or UnitIsPlayer("target") or not UnitCanAttack("player", "target") then return end
+    d.sends = d.sends + 1
+    local text
+    if d.probe and math.mod(d.sends, 2) == 0 then
+        text = DEBUG_PROBES[math.mod(d.sends / 2 - 1, table.getn(DEBUG_PROBES)) + 1]
+    else
+        text = "limit=" .. DEBUG_LIMITS[math.mod(d.sends - 1, table.getn(DEBUG_LIMITS)) + 1]
+    end
+    if not self:DebugLine("TARGET\t" .. DebugEscape(UnitName("target")) .. "\t" .. tostring(GuidOf("target"))) then return end
+    d.sending = true
+    SendAddonMessage(UDTS_TM, text, channel)
+    d.sending = nil
+end
+
+function Ursol:ThreatDebugStop()
+    local d = self.debug
+    if not d then
+        Chronicle:Print("Threat debug is not running.")
+        return
+    end
+    self.debug = nil
+    -- Do not overwrite another addon's later hook. A retained wrapper is inert
+    -- outside captures and reused, rather than stacking another wrapper.
+    if SendAddonMessage == self.debugSendWrapper then
+        SendAddonMessage = self.debugSendOriginal
+        self.debugSendOriginal, self.debugSendWrapper = nil, nil
+    end
+    d.frame:UnregisterEvent("CHAT_MSG_ADDON")
+    d.frame:SetScript("OnEvent", nil)
+    d.frame:SetScript("OnUpdate", nil)
+    local summary = "summary: requests sent " .. d.sends .. ", threat answers " .. d.answers
+        .. ", most players in one answer " .. d.maxEntries .. ", longest answer " .. d.maxLen
+        .. " chars, possible second parts " .. d.followups
+    table.insert(d.lines, "# " .. summary)
+    local ok, err = ChronicleFile:AppendToFile(d.file, table.concat(d.lines, "\n") .. "\n")
+    if ok then
+        Chronicle:Print("Threat debug " .. summary .. ". Written to CustomData\\" .. d.file)
+    else
+        Chronicle:Print("Threat debug: could not write " .. d.file .. ": " .. tostring(err))
+    end
+end
+
+function Ursol:ThreatDebug(arg)
+    arg = strlower(arg or "")
+    if arg == "stop" then
+        self:ThreatDebugStop()
+    elseif arg == "" or arg == "probe" then
+        self:ThreatDebugStart(arg == "probe")
+    else
+        Chronicle:Print("/chronicle threatdebug [probe|stop]")
     end
 end
 
