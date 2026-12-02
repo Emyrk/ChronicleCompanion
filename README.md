@@ -85,6 +85,13 @@ not implemented v1 features.
 
 You can also use `/chron` as a shorthand for `/chronicle`.
 
+**Threat tables can be capped by the server.** In Hapto's 2026-11-19
+Blackwing Lair logs, the server's threat API returned at most 10 players
+regardless of the requested limit: the 9 highest threats plus the requester.
+Increasing `threatLimit` therefore does not guarantee a full raid table.
+Other players' logs can provide entries missing from your own table.
+This is an observed server behavior, not a guaranteed limit on every server.
+
 ## Contributing
 
 Pull requests are welcome. For major changes, please open an issue first to discuss what you would like to change.

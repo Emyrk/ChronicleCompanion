@@ -1061,7 +1061,7 @@ function Ursol:RefreshOptions()
             side.queryDesc:SetText("auto: no server answer, requests stopped")
         end
     elseif mode == "on" then
-        side.queryDesc:SetText("on: this addon always asks the server")
+        side.queryDesc:SetText("on: always asks; observed server cap: 10 players (top 9 + you)")
     else
         side.queryDesc:SetText("off: only listens to other addons")
     end
