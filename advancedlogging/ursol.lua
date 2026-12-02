@@ -43,6 +43,7 @@ local Ursol = {
     missingMarks = {},  -- [guid] = consecutive scans the mark was not seen in
     markScanAt = nil,   -- pending scan after RAID_TARGET_UPDATE
     lastThreat = {},    -- [mobGuid] = { list, time }
+    fullThreat = {},    -- [mobGuid] = { count, time } of the longest recent "self" table
     caps = {},          -- what this client provides, see DetectCaps
     threatServer = nil, -- true once the server (or a group relay) answered a threat request
     threatUnanswered = 0, -- requests sent since the last answer
@@ -390,6 +391,9 @@ function Ursol:Cleanup(now)
     for guid, data in pairs(self.lastThreat) do
         if now - data.time > 30 then self.lastThreat[guid] = nil end
     end
+    for guid, data in pairs(self.fullThreat) do
+        if now - data.time > 30 then self.fullThreat[guid] = nil end
+    end
     -- in-combat units not seen for a minute (out of range, gone): forget them
     -- without writing anything, we do not know how their fight ended
     for guid, seen in pairs(self.inCombat) do
@@ -407,6 +411,7 @@ function Ursol:Reset()
     self.missingMarks = {}
     self.markScanAt = nil
     self.lastThreat = {}
+    self.fullThreat = {}
 end
 
 -- =============================================================================
@@ -816,6 +821,24 @@ local function RoundThreatList(list)
 end
 Ursol.RoundThreatList = RoundThreatList
 
+-- seconds a longer "self" threat table hides shorter ones for the same mob
+local FULL_THREAT_KEEP = 1.5
+
+--- Number of non-empty entries of a ";"-separated threat list.
+local function CountThreatEntries(list)
+    local count, from = 0, 1
+    local len = strlen(list)
+    while from <= len do
+        local sep = strfind(list, ";", from, true)
+        local stop = sep or (len + 1)
+        if stop > from then count = count + 1 end
+        if not sep then break end
+        from = sep + 1
+    end
+    return count
+end
+Ursol.CountThreatEntries = CountThreatEntries
+
 function Ursol:WriteThreat(mobGuid, mobName, source, list)
     if not list or list == "" then return end
     list = RoundThreatList(list)
@@ -824,6 +847,22 @@ function Ursol:WriteThreat(mobGuid, mobName, source, list)
     local last = self.lastThreat[key]
     -- several addons can receive / relay the same table within the same second
     if last and last.list == list and (now - last.time) < 1.5 then return end
+    -- The server answers every request sent by this client: this addon's
+    -- (limit=threatLimit) but also TWThreat's / pfUI-ThreatPlates' smaller
+    -- ones (often 4 players). A shorter server answer that arrives less than
+    -- FULL_THREAT_KEEP seconds after a longer one for the same mob is not
+    -- written. This favors table coverage but can discard newer values in
+    -- shorter answers within that window.
+    local count = CountThreatEntries(list)
+    if source == "self" then
+        local full = self.fullThreat[key]
+        if full and count < full.count and (now - full.time) < FULL_THREAT_KEEP then return end
+        if not full then
+            full = {}
+            self.fullThreat[key] = full
+        end
+        full.count, full.time = count, now
+    end
     -- PERF (local change): the mob's entry is updated in place (was a new table per line)
     if last then
         last.list, last.time = list, now
