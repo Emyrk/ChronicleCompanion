@@ -6,16 +6,32 @@ own threat answers that the addon logs (`THREAT` lines: the server's top 9
 plus the player who asked, about once a second), and looks at which players
 the **Shadowflame Jets** pick.
 
-```powershell
-cd D:\OctoWoW\Interface\AddOns\ChronicleCompanion\tools\threat-rebuild   # this folder of the repo
-dotnet run ThreatRebuild.cs -- D:\OctoWoW\CustomData\Chronicle_Haptorozoide_BlackwingLair_2026-11-19.txt
+From this directory (paths are examples, quote paths containing spaces):
+
+```sh
+dotnet run ThreatRebuild.cs -- --sql /path/to/server-tables /path/to/Chronicle_Player_BlackwingLair_YYYY-MM-DD.txt
 ```
 
 Several logs can be given at once (all BWL logs: every Firemaw fight is used,
 and the same kill logged by two characters of the same raid is counted once).
-Options: `--out <dir>` (default `.\out`), `--sql <dir>` (server tables,
-default `D:\OctoWoW\Interface\AddOns\OctoSim\tools\source`), `--boss <name>`.
-Needs the .NET 10 SDK (`dotnet run` of a single .cs file, no package).
+Requires `--sql <dir>` containing **both** `tw_world_spell_template.sql` and
+`tw_world_spell_threat.sql`, exported in the formats described below. These
+external server tables are not included in this repository. No local OctoSim
+installation or Windows-specific path is assumed.
+
+Options: `--out <dir>` (default `out` in the current directory), `--boss <name>`,
+`--help`. Needs the .NET 10 SDK (single-file `dotnet run`, no packages).
+This is an offline analysis tool, not loaded by the addon. SQL is parsed as
+text, not executed. Use trusted, well-formed inputs: this is not a general SQL
+or malformed-log parser. Reports overwrite the three output files and contain
+player names and log filenames; keep them private. CSV text is not sanitized
+for spreadsheet formulas, and names/filenames containing commas are unsupported.
+
+Expected SQL dump formats: `spell_threat` uses single-line
+``INSERT INTO `spell_threat` VALUES (...),(...);`` statements in table column
+order (entry, Threat, multiplier, ap_bonus). `spell_template` uses named-column
+``INSERT INTO `spell_template` (`entry`, ...) VALUES`` headers with tuples on
+the same line or one tuple per following line. Other SQL layouts are unsupported.
 
 Output in `out\`:
 - `report.txt`: fights, accuracy, per-player model/server ratio, jet analysis,
@@ -54,7 +70,14 @@ Two corrections, both learnt **online** (only from earlier data):
 Every server value then resets the player's estimate (the "correction"); between
 two of them the estimate moves with the model.
 
-## Accuracy (16 fights, 2026-10-25 → 2026-11-19 logs)
+## Historical accuracy (16 fights, 2026-10-25 → 2026-11-19 logs)
+
+These figures and the jet observations below were reported by the original
+upstream author. The logs and SQL data are not included, so they have not been
+reproduced here. This port scores predictions before learning the current
+sample's scale, fixing a look-ahead in the original measurement; the historical
+figures must not be treated as validation of the corrected implementation.
+Calibration accumulates across fights within each input log, not across logs.
 
 Measured against each server value *before* using it:
 
@@ -104,3 +127,16 @@ remains but can also come from who stands far (healers, paladins: 232 of the
 - Only what the logging client saw is in the log (200 yd).
 - Spell lists (`spell_template`, `spell_threat`) are the tortoise-wow tables
   copied by OctoSim; OctoWoW may differ slightly (e.g. Salvation).
+
+## Synthetic smoke test
+
+With Python 3 and the .NET 10 SDK on PATH:
+
+```sh
+python3 smoke_test.py
+```
+
+The test creates temporary synthetic SQL/log inputs, checks CLI errors, runs a
+fight with damage, server anchors, Wing Buffet and a jet, and checks generated
+reports. It does not validate real raid accuracy, the completeness of server
+spell data, or every event type. It needs no real log or SQL fixtures.

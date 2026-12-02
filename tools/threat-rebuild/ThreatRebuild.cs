@@ -1,7 +1,7 @@
 // ThreatRebuild - rebuilds per-player threat on Firemaw from ChronicleCompanion logs
 // and checks it against the server's THREAT lines (top 9 + requester).
 //
-//   dotnet run ThreatRebuild.cs -- [--sql <dir>] [--out <dir>] [--boss Firemaw] <log> [<log> ...]
+//   dotnet run ThreatRebuild.cs -- --sql <dir> [--out <dir>] [--boss Firemaw] <log> [<log> ...]
 //
 // See README.md for the model, its coefficients and its limits.
 using System;
@@ -12,23 +12,53 @@ using System.Linq;
 using System.Text;
 
 var inv = CultureInfo.InvariantCulture;
-string sqlDir = @"D:\OctoWoW\Interface\AddOns\OctoSim\tools\source";
+string sqlDir = "";
 string outDir = Path.Combine(Directory.GetCurrentDirectory(), "out");
 string bossName = "Firemaw";
 var logs = new List<string>();
+const string usage = "usage: dotnet run ThreatRebuild.cs -- --sql <dir> [--out <dir>] [--boss Firemaw] <log> [...]";
 for (int i = 0; i < args.Length; i++)
 {
-    if (args[i] == "--sql") sqlDir = args[++i];
-    else if (args[i] == "--out") outDir = args[++i];
-    else if (args[i] == "--boss") bossName = args[++i];
-    else logs.Add(args[i]);
+    string arg = args[i];
+    if (arg == "--help" || arg == "-h") { Console.WriteLine(usage); return; }
+    if (arg == "--sql" || arg == "--out" || arg == "--boss")
+    {
+        if (i + 1 == args.Length || args[i + 1].StartsWith("--"))
+        {
+            Console.Error.WriteLine("Missing value for " + arg + "\n" + usage);
+            Environment.ExitCode = 1;
+            return;
+        }
+        string value = args[++i];
+        if (arg == "--sql") sqlDir = value;
+        else if (arg == "--out") outDir = value;
+        else bossName = value;
+    }
+    else if (arg.StartsWith("--"))
+    {
+        Console.Error.WriteLine("Unknown option: " + arg + "\n" + usage);
+        Environment.ExitCode = 1;
+        return;
+    }
+    else logs.Add(arg);
 }
-if (logs.Count == 0)
+if (logs.Count == 0 || string.IsNullOrWhiteSpace(sqlDir))
 {
-    Console.WriteLine("usage: dotnet run ThreatRebuild.cs -- [--sql dir] [--out dir] [--boss Firemaw] <log> [...]");
+    Console.Error.WriteLine("Provide --sql and at least one log.\n" + usage);
+    Environment.ExitCode = 1;
     return;
 }
-Directory.CreateDirectory(outDir);
+foreach (var path in logs.Concat(new[] {
+    Path.Combine(sqlDir, "tw_world_spell_threat.sql"),
+    Path.Combine(sqlDir, "tw_world_spell_template.sql") }))
+{
+    if (!File.Exists(path))
+    {
+        Console.Error.WriteLine("Input file not found: " + path);
+        Environment.ExitCode = 1;
+        return;
+    }
+}
 
 var spells = SpellData.Load(sqlDir);
 Console.WriteLine($"spell_template: {spells.Template.Count} spells, spell_threat: {spells.Threat.Count}");
@@ -59,6 +89,7 @@ foreach (var log in logs)
 }
 
 Report.Write(report, jetCsv, accCsv, allFights, spells);
+Directory.CreateDirectory(outDir);
 File.WriteAllText(Path.Combine(outDir, "report.txt"), report.ToString());
 File.WriteAllText(Path.Combine(outDir, "jets.csv"), jetCsv.ToString());
 File.WriteAllText(Path.Combine(outDir, "accuracy.csv"), accCsv.ToString());
@@ -593,8 +624,6 @@ class Replay
             if (!byName.TryGetValue(p[0], out string guid)) continue;
             double model = pure.TryGetValue(guid, out double m) ? m : 0;
             double since = sinceAnchor.TryGetValue(guid, out double si) ? si : 0;
-            // scale (server units / model units) learnt from the totals, online
-            if (model > 500 && srv > 0) { scaleNum += srv; scaleDen += model; scale = scaleNum / scaleDen; }
             double s = double.IsNaN(scale) ? 1 : scale;
             bool had = anchorVal.TryGetValue(guid, out double prev);
             double age = had ? (ts - anchorTime[guid]) / 1000.0 : double.NaN;
@@ -604,6 +633,9 @@ class Replay
                 Time = T(ts), Name = p[0], Server = srv, Pure = model * s, Anchored = pred, Age = age,
                 Gain = had ? srv - prev : double.NaN, PredGain = had ? since * s * Calib(guid) : double.NaN,
             });
+            // Score first, then learn from this sample. Otherwise its server value
+            // leaks into the very prediction being measured.
+            if (model > 500 && srv > 0) { scaleNum += srv; scaleDen += model; scale = scaleNum / scaleDen; }
             if (had && age < 3)
             {
                 // per-player correction of the model increment (talents, unknown modifiers)
@@ -771,7 +803,7 @@ static class Report
             r.AppendLine($"    by quarter of the threat table: top {q[0]}, 2nd {q[1]}, 3rd {q[2]}, bottom {q[3]}  (random: {(set.Count / 4.0).ToString("F1", inv)} each)");
             int inTop10 = set.Count(x => x.j.Rank <= 10);
             double expTop10 = set.Sum(x => Math.Min(10, x.j.Players) / (double)x.j.Players);
-            r.AppendLine($"    victim in the server's visible top 10: {inTop10} (random: {expTop10.ToString("F1", inv)})");
+            r.AppendLine($"    victim in the estimated top 10: {inTop10} (random: {expTop10.ToString("F1", inv)})");
             var withPos = set.Where(x => x.j.DistRank > 0).ToList();
             if (withPos.Count > 0)
             {
@@ -831,7 +863,7 @@ static class Report
         r.AppendLine($"  victims with a server value less than 5 s old: {anchoredVictims} of {allJets.Count}; the others are model-only estimates");
         r.AppendLine("  victims by class: " + string.Join(", ", allJets.GroupBy(x => x.j.Class).OrderByDescending(g => g.Count()).Select(g => $"{(g.Key == "" ? "?" : g.Key)} {g.Count()}")));
         r.AppendLine();
-        r.AppendLine("  first jets of each fight, with the estimated table (* = server value < 5 s old):");
+        r.AppendLine("  first jets of each fight, with the estimated table (* = has a server anchor):");
         foreach (var f in used)
         {
             foreach (var j in f.Jets.Where(j => j.Rank > 0).Take(3))
