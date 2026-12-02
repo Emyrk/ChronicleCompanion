@@ -610,25 +610,36 @@ end
 ---@return string payload Semicolon-separated guid,raidIndex,subgroup,rank mappings, or nil while incomplete
 ---@return number memberCount Current raid size
 ---@return boolean inRaid Whether the player currently has raid members
+-- PERF (local change): one reused list of members and prebuilt "raidN" tokens;
+-- each member is joined with one ".." chain (was a new 4-field table per member
+-- and a new list per snapshot). Same text: ".." formats numbers like tostring.
+local raidGroupMembers = {}
+local RAID_UNIT_TOKENS = {}
+for i = 1, 40 do RAID_UNIT_TOKENS[i] = "raid" .. i end
+
 function ChronicleLog:BuildRaidGroupPayload()
-    local members = {}
+    local members = raidGroupMembers
     local memberCount = GetNumRaidMembers() or 0
 
     if memberCount <= 0 then
         return "", 0, false
     end
 
+    local payload = nil
     for raidIndex = 1, memberCount do
         local name, rank, subgroup = GetRaidRosterInfo(raidIndex)
-        local guid = GetUnitGUID("raid" .. raidIndex)
+        local guid = GetUnitGUID(RAID_UNIT_TOKENS[raidIndex] or ("raid" .. raidIndex))
         if not name or rank == nil or not subgroup or subgroup < 1 or subgroup > 8 or not guid then
+            for i = 1, raidIndex - 1 do members[i] = nil end
             return nil, memberCount, true
         end
 
-        members[raidIndex] = table.concat({ guid, raidIndex, subgroup, rank }, ",")
+        members[raidIndex] = guid .. "," .. raidIndex .. "," .. subgroup .. "," .. tostring(rank)
     end
 
-    return table.concat(members, ";"), memberCount, true
+    payload = table.concat(members, ";", 1, memberCount)
+    for i = 1, memberCount do members[i] = nil end
+    return payload, memberCount, true
 end
 
 --- Captures and emits the raid composition when changed or explicitly forced.

@@ -86,25 +86,63 @@ end
 --- Aura slots 1-32 are buffs, 33-48 are debuffs.
 ---@param unitData table Unit data from GetUnitData containing aura, auraApplications arrays
 ---@return string auras CSV of aura spell IDs and stack counts
-local function GetUnitAuras(unitData)
-    local auraIds = unitData.aura
-    local auraStacks = unitData.auraApplications
-    
+-- PERF: one reused table for the parts (was a new table per call)
+local auraParts = {}
+
+local function AurasCsv(auraIds, auraStacks)
     if not auraIds then
         return ""
     end
-    
-    local parts = {}
+
+    local parts = auraParts
+    local n = 0
     for i = 1, 48 do
         local spellId = auraIds[i]
         if spellId and spellId > 0 then
             local stacks = (auraStacks and auraStacks[i]) or 1
             if stacks < 1 then stacks = 1 end
-            table.insert(parts, spellId .. "=" .. stacks)
+            n = n + 1
+            parts[n] = spellId .. "=" .. stacks
         end
     end
-    
-    return table.concat(parts, ",")
+
+    local csv = table.concat(parts, ",", 1, n)
+    for i = 1, n do parts[i] = nil end
+    return csv
+end
+
+local function GetUnitAuras(unitData)
+    return AurasCsv(unitData.aura, unitData.auraApplications)
+end
+
+-- PERF: GetUnitData builds a table with every field of the unit (aura arrays
+-- included) just to read the two aura arrays: on a pull, dozens of new units
+-- made one frame allocate hundreds of KB. The arrays are read with
+-- GetUnitField instead. The first time, both ways are compared; if they ever
+-- disagree on that probe (other Nampower build), GetUnitData is used from then on.
+-- nil: not checked yet, true: use GetUnitField, false: use GetUnitData
+local useFieldAuras = nil
+
+--- Auras CSV of a unit, or nil when the unit is unknown (as GetUnitData == nil).
+local function UnitAurasOf(guid)
+    local getField = GetUnitField
+    if useFieldAuras ~= false and getField then
+        local ok, ids = pcall(getField, guid, "aura")
+        if ok and type(ids) == "table" then
+            local okS, stacks = pcall(getField, guid, "auraApplications")
+            local csv = AurasCsv(ids, okS and stacks or nil)
+            if useFieldAuras then return csv end
+            local unitData = GetUnitData(guid)
+            if unitData and GetUnitAuras(unitData) == csv then
+                useFieldAuras = true
+                return csv
+            end
+            useFieldAuras = false
+        end
+    end
+    local unitData = GetUnitData(guid)
+    if not unitData then return nil end
+    return GetUnitAuras(unitData)
 end
 
 -- =============================================================================
@@ -184,20 +222,30 @@ end
 
 --- Flushes any pending transmog data that hasn't received new messages for a while.
 --- Call this periodically (e.g., from OnUpdate or a timer).
+local transmogFlushList = {}
+
 function ChronicleLog:FlushPendingTransmog()
+    -- PERF: nothing pending (the usual case): no temporary table
+    if next(pendingTransmogTime) == nil then return end
     local now = GetTime()
     local timeout = 0.5  -- Write after 0.5 seconds of no new messages
     
     -- Collect names to flush first (avoid modifying table during iteration)
-    local toFlush = {}
+    -- PERF (local change): one reused list instead of a new table every 0.5 s
+    -- while a transmog answer is pending
+    local toFlush = transmogFlushList
+    local n = 0
     for playerName, lastTime in pairs(pendingTransmogTime) do
         if (now - lastTime) > timeout and pendingTransmog[playerName] then
-            table.insert(toFlush, playerName)
+            n = n + 1
+            toFlush[n] = playerName
         end
     end
-    
+
     -- Now flush collected entries
-    for _, playerName in ipairs(toFlush) do
+    for i = 1, n do
+        local playerName = toFlush[i]
+        toFlush[i] = nil
         self:WriteCombatantTransmog(playerName, pendingTransmog[playerName])
         pendingTransmog[playerName] = nil
         pendingTransmogTime[playerName] = nil
@@ -255,12 +303,12 @@ function ChronicleLog:CheckUnit(guid)
         return
     end
     
-    -- Validate unit exists
-    local unitData = GetUnitData(guid)
-    if not unitData then
+    -- Validate unit exists (and read its auras, see UnitAurasOf)
+    local auras = UnitAurasOf(guid)
+    if not auras then
         return
     end
-    
+
     local name = UnitName(guid)
     if not name then
         return
@@ -271,8 +319,7 @@ function ChronicleLog:CheckUnit(guid)
     local canCooperate = UnitCanCooperate("player", guid) and 1 or 0
     local level = UnitLevel(guid) or 0
     local maxHealth = UnitHealthMax(guid) or 0
-    local auras = GetUnitAuras(unitData)
-    
+
     -- Check for owner (pets)
     local ownerGuid = GetUnitGUID(guid .. "owner")
 

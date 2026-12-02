@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -24,13 +26,10 @@ jobs:
       - run: 'npm run check --prefix tools/write-arity'
       - name: Build Lua 5.0.3
         run: 'tools/install_lua_5_0_3.sh "$RUNNER_TEMP/lua-5.0.3"'
-      - name: Run duplicate load tests
-        run: '"$RUNNER_TEMP/lua-5.0.3/bin/lua" tests/duplicate_load_test.lua'
-      - name: Run raid composition tests
-        run: '"$RUNNER_TEMP/lua-5.0.3/bin/lua" tests/raid_composition_test.lua'
-      - name: Run Ursol client tests
-        run: '"$RUNNER_TEMP/lua-5.0.3/bin/lua" tests/ursol_client_test.lua'
-      - name: Run writer correctness tests
-        run: '"$RUNNER_TEMP/lua-5.0.3/bin/lua" tests/write_correctness_test.lua'
-      - name: Run talent invalidation tests
-        run: '"$RUNNER_TEMP/lua-5.0.3/bin/lua" tests/talent_invalidation_test.lua'
+      - name: Run all Lua tests
+        run: |
+          for test in tests/*_test.lua; do
+            "$RUNNER_TEMP/lua-5.0.3/bin/lua" "$test"
+          done
+      - name: Compare performance-port output with pre-port baseline
+        run: 'tools/check_output_equivalence.sh "$RUNNER_TEMP/lua-5.0.3/bin/lua" d87afbb5bf9541b2e21388d2c549178c6b65003f "$RUNNER_TEMP/output-equivalence"'
