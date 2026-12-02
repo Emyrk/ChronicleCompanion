@@ -82,21 +82,30 @@ local DEFAULTS = {
     threatLimit = 10,
 }
 
+-- Saved-variable names are reused on hot paths.
+local DB_KEYS = {}
+for key in pairs(DEFAULTS) do DB_KEYS[key] = "ursol_" .. key end
+
 function Ursol:Get(key)
     local db = ChronicleCompanionDB and ChronicleCompanionDB.advancedLog
-    if db and db["ursol_" .. key] ~= nil then
-        return db["ursol_" .. key]
+    if db then
+        local value = db[DB_KEYS[key] or ("ursol_" .. key)]
+        if value ~= nil then return value end
     end
     return DEFAULTS[key]
 end
 
 function Ursol:Set(key, value)
-    ChronicleLog:SetSetting("ursol_" .. key, value)
+    ChronicleLog:SetSetting(DB_KEYS[key] or ("ursol_" .. key), value)
 end
 
 -- =============================================================================
 -- Helpers
 -- =============================================================================
+
+local pcall, tonumber, pairs, next = pcall, tonumber, pairs, next
+local floor, mod = math.floor, math.mod
+local strsub, strfind, GetTime = strsub, strfind, GetTime
 
 local function IsCreature(guid)
     return guid and strsub(guid, 1, 5) == "0xF13"
@@ -107,8 +116,9 @@ local function ValidGuid(guid)
 end
 
 local function SafeField(unit, field)
-    if not GetUnitField then return nil end
-    local ok, value = pcall(GetUnitField, unit, field)
+    local getField = GetUnitField
+    if not getField then return nil end
+    local ok, value = pcall(getField, unit, field)
     if ok then return value end
     return nil
 end
@@ -158,15 +168,18 @@ local function GroupTokens()
     return tokens
 end
 
+-- PERF (local change): prebuilt tokens instead of "raid" .. i on every iteration
 local function UnitTokenByName(name)
     local raid = GetNumRaidMembers() or 0
     if raid > 0 then
         for i = 1, raid do
-            if UnitName("raid" .. i) == name then return "raid" .. i end
+            local unit = RAID_TOKENS[i] or ("raid" .. i)
+            if UnitName(unit) == name then return unit end
         end
     else
         for i = 1, (GetNumPartyMembers() or 0) do
-            if UnitName("party" .. i) == name then return "party" .. i end
+            local unit = PARTY_TOKENS[i] or ("party" .. i)
+            if UnitName(unit) == name then return unit end
         end
     end
     return nil
@@ -251,6 +264,7 @@ function Ursol:DetectCaps()
     caps.guid = GetUnitGUID ~= nil or SUPERWOW_VERSION ~= nil
     caps.position = caps.fields and (self.positionApi == "classicapi" or self.positionApi == "superwow")
     caps.marks = GetRaidTargetIndex ~= nil and caps.guid
+    self.cfg = nil
 end
 
 --- True when the client can produce this line type.
@@ -268,16 +282,53 @@ function Ursol:MissingText(key)
 end
 
 --- Setting on and supported by the client. Positions also need UNIT_STATE.
-function Ursol:Active(key)
+local function ComputeActive(self, key)
     if not self:Get(key) or not self:Available(key) then return false end
-    if key == "position" then return self:Active("unitState") end
+    if key == "position" then return ComputeActive(self, "unitState") end
     return true
 end
 
-local function Round(value, decimals)
-    local mult = 1
-    for i = 1, (decimals or 0) do mult = mult * 10 end
-    return math.floor(value * mult + 0.5) / mult
+-- PERF: settings read on every frame / every unit snapshot are resolved once
+-- into Ursol.cfg. The cache is dropped whenever a setting is written
+-- (ChronicleLog:SetSetting, used by Ursol:Set, the options panel and the slash
+-- command), when the capabilities are detected again, and when the saved
+-- variables table itself is replaced ("Reset Settings", SavedVariables load).
+function Ursol:Cfg()
+    local cfg = self.cfg
+    local db = ChronicleCompanionDB
+    local adv = db and db.advancedLog
+    if cfg and cfg.db == db and cfg.adv == adv then return cfg end
+    cfg = { db = db, adv = adv }
+    for key in pairs(NEEDS) do
+        cfg[key] = ComputeActive(self, key)
+    end
+    cfg.targetInterval = tonumber(self:Get("targetInterval")) or 0.25
+    cfg.positionInterval = tonumber(self:Get("positionInterval")) or 1
+    cfg.minMove = tonumber(self:Get("positionMinMove")) or 0.5
+    cfg.threatInterval = math.max(0.3, tonumber(self:Get("threatInterval")) or 1)
+    self.cfg = cfg
+    return cfg
+end
+
+function Ursol:InvalidateSettings()
+    self.cfg = nil
+end
+
+function Ursol:Active(key)
+    local value = self:Cfg()[key]
+    if value == nil then return ComputeActive(self, key) end
+    return value
+end
+
+local originalSetSetting = ChronicleLog.SetSetting
+function ChronicleLog:SetSetting(key, value)
+    Ursol.cfg = nil
+    return originalSetSetting(self, key, value)
+end
+
+-- Round(value, 1) of the original code: floor(value * 10 + 0.5) / 10
+local function Round1(value)
+    return floor(value * 10 + 0.5) / 10
 end
 
 function Ursol:ThreatQueryActive()
@@ -307,9 +358,18 @@ end
 -- =============================================================================
 
 local originalCheckUnit = ChronicleLog.CheckUnit
+local time = time
 function ChronicleLog:CheckUnit(guid)
-    if IsCreature(guid) then
+    if not guid then return end
+    if strsub(guid, 1, 5) == "0xF13" then
         Ursol.hostiles[guid] = GetTime()
+    end
+    -- PERF: fast path of the original CheckUnit (units.lua) for the common case,
+    -- a unit already logged and not stale: same test, one call less per GUID
+    local units = self.units
+    local lastLogged = units.logged[guid]
+    if lastLogged and (time() - lastLogged) < units.staleTimeout then
+        return
     end
     return originalCheckUnit(self, guid)
 end
@@ -402,7 +462,7 @@ local POWER_FIELDS = {
 local function PowerTypeOf(unit)
     local bytes0 = SafeField(unit, "bytes0")
     if bytes0 then
-        return math.mod(math.floor(bytes0 / 16777216), 256)
+        return mod(floor(bytes0 / 16777216), 256)
     end
     if UnitPowerType then
         local ok, pt = pcall(UnitPowerType, unit)
@@ -420,32 +480,32 @@ end
 -- PERF (local change): the snapshot is taken into one reused scratch table; a
 -- unit's lastData table is only created/updated when something changed.
 local scratch = {}
-local SNAP_FIELDS = { "hp", "maxHp", "powerType", "power", "maxPower", "x", "y", "z", "map" }
-local NSNAP = 9
 
 function Ursol:Snapshot(guid, unit)
     local hp = SafeField(unit, "health")
     if not hp then return nil end
     local data = scratch
-    for i = 1, NSNAP do data[SNAP_FIELDS[i]] = nil end
     data.hp = hp
     data.maxHp = SafeField(unit, "maxHealth") or ""
+    data.powerType, data.power, data.maxPower = nil, nil, nil
+    data.x, data.y, data.z, data.map = nil, nil, nil, nil
 
     local pt = PowerTypeOf(unit)
     local spec = pt and POWER_FIELDS[pt]
     if spec then
         local value, max = SafeField(unit, spec[1]), SafeField(unit, spec[2])
         if value then
+            local div = spec[3]
             data.powerType = pt
-            data.power = math.floor(value / spec[3])
-            data.maxPower = max and math.floor(max / spec[3]) or ""
+            data.power = floor(value / div)
+            data.maxPower = max and floor(max / div) or ""
         end
     end
 
-    if self:Active("position") then
+    if self:Cfg().position then
         local x, y, z, mapId = self:Position(unit)
         if x then
-            data.x, data.y, data.z = Round(x, 1), Round(y, 1), Round(z, 1)
+            data.x, data.y, data.z = Round1(x), Round1(y), Round1(z)
             data.map = mapId
         end
     end
@@ -459,10 +519,11 @@ function Ursol:Changed(old, new)
         or old.maxPower ~= new.maxPower or old.powerType ~= new.powerType or old.map ~= new.map then
         return true
     end
-    if new.x and not old.x then return true end
-    if new.x and old.x then
-        local minMove = tonumber(self:Get("positionMinMove")) or 0.5
-        local dx, dy, dz = new.x - old.x, new.y - old.y, new.z - old.z
+    local nx, ox = new.x, old.x
+    if nx and not ox then return true end
+    if nx and ox then
+        local minMove = self:Cfg().minMove
+        local dx, dy, dz = nx - ox, new.y - old.y, new.z - old.z
         if (dx * dx + dy * dy + dz * dz) >= minMove * minMove then return true end
     end
     return false
@@ -476,10 +537,9 @@ function Ursol:WriteUnitState(guid, unit)
     if not self:Changed(old, data) then return end
     -- keep a copy of the scratch snapshot (reusing the unit's previous table)
     local keep = old or {}
-    for i = 1, NSNAP do
-        local k = SNAP_FIELDS[i]
-        keep[k] = data[k]
-    end
+    keep.hp, keep.maxHp, keep.powerType, keep.power, keep.maxPower =
+        data.hp, data.maxHp, data.powerType, data.power, data.maxPower
+    keep.x, keep.y, keep.z, keep.map = data.x, data.y, data.z, data.map
     self.lastData[guid] = keep
     data = keep
     ChronicleLog:CheckUnit(guid)
@@ -503,7 +563,7 @@ local function IsGrouped(isPlayer, isPet, partyIndex, raidIndex)
 end
 
 function Ursol:OnUnitEvent(guid, isPlayer, isPet, partyIndex, raidIndex)
-    if not self:Active("unitState") or not ValidGuid(guid) then return end
+    if not self:Cfg().unitState or not ValidGuid(guid) then return end
     if IsGrouped(isPlayer, isPet, partyIndex, raidIndex) or self:IsTracked(guid) then
         -- written right away so the timestamp is the one of the event
         self:WriteUnitState(guid, guid)
@@ -564,7 +624,7 @@ function Ursol:CheckCombat(guid)
 end
 
 function ChronicleLog:UNIT_FLAGS_GUID(guid)
-    if Ursol:Active("combat") and ValidGuid(guid) then
+    if Ursol:Cfg().combat and ValidGuid(guid) then
         Ursol:CheckCombat(guid)
     end
 end
@@ -575,21 +635,28 @@ end
 
 function Ursol:PollTargets()
     local count = 0
-    for guid in pairs(self.hostiles) do
-        if self:IsTracked(guid) then
+    -- PERF: settings do not change during the loop
+    local cfg = self:Cfg()
+    local doState, doCombat, doTarget = cfg.unitState, cfg.combat, cfg.target
+    local dirty, lastTarget = self.dirty, self.lastTarget
+    -- `seen` is the value IsTracked() reads: CheckCombat only updates the
+    -- entry of the unit being polled, after this test
+    for guid, seen in pairs(self.hostiles) do
+        if (GetTime() - seen) < HOSTILE_TTL then
             count = count + 1
             if count > MAX_POLL_UNITS then return end
             -- health / power too: the *_GUID events may only fire for units bound
             -- to a token; the snapshot is written only if something changed
-            if self:Active("unitState") then self:MarkDirty(guid, guid) end
+            if doState and ValidGuid(guid) then dirty[guid] = guid end
             -- combat flag too: UNIT_FLAGS_GUID may only fire for units bound to a token
-            if self:Active("combat") then self:CheckCombat(guid) end
-            local target = SafeField(guid, "target")
+            if doCombat then self:CheckCombat(guid) end
+            -- (the target field is only needed for UNIT_TARGET)
+            local target = doTarget and SafeField(guid, "target")
             if not ValidGuid(target) then target = "" end
-            if self:Active("target") and self.lastTarget[guid] ~= target then
+            if doTarget and lastTarget[guid] ~= target then
                 -- nil means the unit is out of range / gone: keep the last known value
                 if SafeField(guid, "health") then
-                    self.lastTarget[guid] = target
+                    lastTarget[guid] = target
                     ChronicleLog:Write2("UNIT_TARGET", guid, target)
                 end
             end
@@ -603,18 +670,20 @@ end
 -- =============================================================================
 
 function Ursol:PollPositions()
-    if not self:Active("position") then return end
+    if not self:Cfg().position then return end
+    local dirty = self.dirty
     local tokens = GroupTokens()
     for i = 1, table.getn(tokens) do
-        local guid = GuidOf(tokens[i])
-        if guid then self:MarkDirty(guid, tokens[i]) end
+        local unit = tokens[i]
+        local guid = GuidOf(unit)
+        if guid then dirty[guid] = unit end
     end
     local count = 0
-    for guid in pairs(self.hostiles) do
-        if self:IsTracked(guid) then
+    for guid, seen in pairs(self.hostiles) do
+        if (GetTime() - seen) < HOSTILE_TTL then
             count = count + 1
             if count > MAX_POLL_UNITS then return end
-            self:MarkDirty(guid, guid)
+            if ValidGuid(guid) then dirty[guid] = guid end
         end
     end
 end
@@ -623,12 +692,19 @@ end
 -- RAID_MARK
 -- =============================================================================
 
+-- PERF (local change): mark tokens built once and a reused `used` table (only
+-- looked up, never iterated). `current` stays a new table: its pairs() order
+-- decides the order of the RAID_MARK lines, and a reused table would change it.
+local MARK_TOKENS = {}
+for i = 1, 8 do MARK_TOKENS[i] = "mark" .. i end
+local usedMarks = {}
+
 function Ursol:ScanMarks()
     if not self:Active("marks") or not ChronicleLog:IsEnabled() then return end
     local current = {}
     -- markN tokens (SuperWoW / ClassicAPI)
     for i = 1, 8 do
-        local guid = GuidOf("mark" .. i)
+        local guid = GuidOf(MARK_TOKENS[i])
         if guid then current[guid] = i end
     end
     -- plain 1.12 fallback: group members and their targets
@@ -644,7 +720,7 @@ function Ursol:ScanMarks()
             unit = RAID_TARGET_TOKENS[unit] or (unit .. "target")
         end
     end
-    local used = {}
+    local used = usedMarks
     for guid, index in pairs(current) do
         used[index] = guid
         self.missingMarks[guid] = nil
@@ -668,6 +744,7 @@ function Ursol:ScanMarks()
             end
         end
     end
+    for index in pairs(used) do used[index] = nil end
     self.marks = current
 end
 
@@ -684,39 +761,57 @@ end
 --- decimal: "Koniz:1:157:100.000000:0;" -> "Koniz:1:157:100:0;".
 --- Works for TWTv4 / TWTRelayV2 (name:tank:threat:perc:melee) and
 --- TMTv1 / PFTPTankV1 (creature:guid:player:perc) lists.
+-- PERF: two reused tables (indexed with counters) instead of one table per
+-- entry plus one per list; called for every threat table received or relayed
+local threatOut = {}
+
+-- PERF (local change): only the percentage field is cut out and replaced; the
+-- rest of the list is copied as whole spans between the replaced fields. The
+-- previous version split every entry into one string per field, joined each
+-- entry again, then joined the entries (~8 strings per entry). Output is the
+-- same, byte for byte; a list with nothing to round is returned as it is.
 local function RoundThreatList(list)
-    local out = {}
+    local out = threatOut
+    local no = 0
+    local copied = 1 -- first character of `list` not yet in `out`
     local from = 1
     local len = strlen(list)
     while from <= len do
         local sep = strfind(list, ";", from, true)
-        local entry = strsub(list, from, (sep or (len + 1)) - 1)
-        local fields = {}
-        local f = 1
-        while true do
-            local c = strfind(entry, ":", f, true)
-            if not c then
-                table.insert(fields, strsub(entry, f))
+        local stop = (sep or (len + 1)) - 1 -- last character of this entry
+        -- the 4th field starts after the 3rd ":" of the entry
+        local c = from - 1
+        for k = 1, 3 do
+            c = strfind(list, ":", c + 1, true)
+            if not c or c > stop then
+                c = nil
                 break
             end
-            table.insert(fields, strsub(entry, f, c - 1))
-            f = c + 1
         end
-        local perc = tonumber(fields[4] or "")
-        if perc then
-            fields[4] = tostring(math.floor(perc * 10 + 0.5) / 10)
+        if c then
+            local fend = strfind(list, ":", c + 1, true)
+            if not fend or fend > stop then fend = stop + 1 end
+            local field = strsub(list, c + 1, fend - 1)
+            local perc = tonumber(field)
+            if perc then
+                local rounded = tostring(floor(perc * 10 + 0.5) / 10)
+                if rounded ~= field then
+                    no = no + 1
+                    out[no] = strsub(list, copied, c)
+                    no = no + 1
+                    out[no] = rounded
+                    copied = fend
+                end
+            end
         end
-        table.insert(out, table.concat(fields, ":"))
         if not sep then break end
-        table.insert(out, ";")
         from = sep + 1
-        if from > len then break end
     end
-    -- keep a trailing ";" when the source had one
-    local result = table.concat(out, "")
-    if strsub(list, len, len) == ";" and strsub(result, -1) ~= ";" then
-        result = result .. ";"
-    end
+    if no == 0 then return list end
+    no = no + 1
+    out[no] = strsub(list, copied)
+    local result = table.concat(out, "", 1, no)
+    for i = 1, no do out[i] = nil end
     return result
 end
 Ursol.RoundThreatList = RoundThreatList
@@ -729,7 +824,12 @@ function Ursol:WriteThreat(mobGuid, mobName, source, list)
     local last = self.lastThreat[key]
     -- several addons can receive / relay the same table within the same second
     if last and last.list == list and (now - last.time) < 1.5 then return end
-    self.lastThreat[key] = { list = list, time = now }
+    -- PERF (local change): the mob's entry is updated in place (was a new table per line)
+    if last then
+        last.list, last.time = list, now
+    else
+        self.lastThreat[key] = { list = list, time = now }
+    end
     if mobGuid ~= "" then ChronicleLog:CheckUnit(mobGuid) end
     ChronicleLog:Write4("THREAT", mobGuid, mobName or "", source, list)
 end
@@ -763,6 +863,18 @@ function Ursol:HandleServerThreat(message)
     end
 end
 
+-- PERF (local change): "relay:<sender>" built once per sender (a raid has at
+-- most 40 of them) instead of once per relayed table
+local relaySources = {}
+local function RelaySource(sender)
+    local source = relaySources[sender]
+    if not source then
+        source = "relay:" .. sender
+        relaySources[sender] = source
+    end
+    return source
+end
+
 --- TWTRelayV2:<mob>#name:tank:threat:perc:melee;...   (mob = the sender's target)
 function Ursol:HandleRelay(message, sender)
     self.threatServer = true -- a group member got an answer: the server has the API
@@ -772,28 +884,38 @@ function Ursol:HandleRelay(message, sender)
     local mobName = strsub(body, 1, sep - 1)
     local mobGuid = ""
     local unit = UnitTokenByName(sender)
-    if unit and UnitName(unit .. "target") == mobName then
-        mobGuid = GuidOf(unit .. "target") or ""
+    if unit then
+        -- PERF (local change): prebuilt "raidNtarget" tokens
+        local targetUnit = RAID_TARGET_TOKENS[unit] or (unit .. "target")
+        if UnitName(targetUnit) == mobName then
+            mobGuid = GuidOf(targetUnit) or ""
+        end
     end
-    self:WriteThreat(mobGuid, mobName, "relay:" .. sender, strsub(body, sep + 1))
+    self:WriteThreat(mobGuid, mobName, RelaySource(sender), strsub(body, sep + 1))
 end
+
+-- PERF: "message starts with X" tested with an anchored find instead of
+-- building the prefix substring of every addon message (these two prefixes
+-- contain no pattern magic characters)
+local RELAY_PREFIX = "^" .. RELAY_API
+local TANKSHARE_PREFIX = "^" .. TANKSHARE_API
 
 local originalChatMsgAddon = ChronicleLog.CHAT_MSG_ADDON
 function ChronicleLog:CHAT_MSG_ADDON(prefix, message, channel, sender)
-    if message and Ursol:Active("threat") then
+    if message and Ursol:Cfg().threat then
         if strfind(message, THREAT_API, 1, true) then
             Ursol:HandleServerThreat(message)
             return
         end
         if prefix == "TWT" and sender ~= UnitName("player") then
-            if strsub(message, 1, strlen(RELAY_API)) == RELAY_API then
+            if strfind(message, RELAY_PREFIX) then
                 Ursol:HandleRelay(message, sender)
                 return
             end
-            if strsub(message, 1, strlen(TANKSHARE_API)) == TANKSHARE_API then
+            if strfind(message, TANKSHARE_PREFIX) then
                 local list = strsub(message, strlen(TANKSHARE_API) + 1)
                 if list ~= "" then
-                    self:Write2("THREAT_TANK", "relay:" .. sender, RoundThreatList(list))
+                    self:Write2("THREAT_TANK", RelaySource(sender or ""), RoundThreatList(list))
                 end
                 return
             end
@@ -804,12 +926,19 @@ function ChronicleLog:CHAT_MSG_ADDON(prefix, message, channel, sender)
     end
 end
 
+local queryLimit, queryText = nil, nil
+
 function Ursol:QueryThreat()
     local channel = GroupChannel()
     if not channel then return end
     if not SendAddonMessage then return end
     if not UnitExists("target") or UnitIsPlayer("target") or not UnitCanAttack("player", "target") then return end
-    SendAddonMessage(UDTS_TM, "limit=" .. (tonumber(self:Get("threatLimit")) or 10), channel)
+    local limit = tonumber(self:Get("threatLimit")) or 10
+    if limit ~= queryLimit then
+        queryLimit = limit
+        queryText = "limit=" .. limit
+    end
+    SendAddonMessage(UDTS_TM, queryText, channel)
     if not self.threatServer then
         self.threatUnanswered = self.threatUnanswered + 1
     end
@@ -819,23 +948,69 @@ end
 -- Polling frame
 -- =============================================================================
 
+-- PERF (local change): every job below runs on a timer (0.25 s targets, 1 s
+-- positions and threat, 5 s marks and cleanup), and the dirty units are only
+-- filled by those polls. The frame computes when the next job is due and
+-- returns at once until then; it also wakes up when the player enters or
+-- leaves combat, when a mark scan is scheduled (RAID_TARGET_UPDATE) and when
+-- settings cache identity or threat-query availability changes. Comparing the
+-- cache object also catches DB replacement and a cache rebuilt before OnUpdate.
+-- Jobs run on the same frame as before.
+local nextDue, dueCombat, dueCfg, dueQueryActive = 0, nil, nil, nil
+
+local function UpdateNextDue(now, inCombat, cfg)
+    local due = Ursol.lastCleanup + 5
+    if cfg.target or cfg.combat then
+        local t = Ursol.lastTargetPoll + cfg.targetInterval
+        if t < due then due = t end
+    end
+    if inCombat then
+        if cfg.position then
+            local t = Ursol.lastPosPoll + cfg.positionInterval
+            if t < due then due = t end
+        end
+        if cfg.marks then
+            local t = Ursol.lastMarkPoll + 5
+            if t < due then due = t end
+        end
+        if cfg.threat and Ursol:ThreatQueryActive() then
+            local t = Ursol.lastQuery + cfg.threatInterval
+            if t < due then due = t end
+        end
+    end
+    -- A job still due (including cleanup at the strict >5 boundary) must wake
+    -- on the very next frame, even for sub-millisecond frame deltas. Check
+    -- external query availability every frame; otherwise wake every 0.25 s at most.
+    if due <= now then due = now end
+    if due > now + 0.25 then due = now + 0.25 end
+    nextDue, dueCombat = due, inCombat
+    dueCfg, dueQueryActive = cfg, Ursol:ThreatQueryActive()
+end
+
 Ursol.frame = CreateFrame("Frame", "ChronicleUrsolFrame")
 Ursol.frame:SetScript("OnUpdate", function()
     if not ChronicleLog.enabled then return end
     local now = GetTime()
     local inCombat = UnitAffectingCombat("player")
+    local cfg = Ursol:Cfg()
+    if now < nextDue and inCombat == dueCombat and not Ursol.markScanAt
+        and cfg == dueCfg and Ursol:ThreatQueryActive() == dueQueryActive
+        and next(Ursol.dirty) == nil then
+        return
+    end
 
     if now - Ursol.lastCleanup > 5 then
         Ursol.lastCleanup = now
         Ursol:Cleanup(now)
     end
 
-    if (Ursol:Active("target") or Ursol:Active("combat")) and now - Ursol.lastTargetPoll >= (tonumber(Ursol:Get("targetInterval")) or 0.25) then
+    cfg = Ursol:Cfg()
+    if (cfg.target or cfg.combat) and now - Ursol.lastTargetPoll >= cfg.targetInterval then
         Ursol.lastTargetPoll = now
         Ursol:PollTargets()
     end
 
-    if inCombat and Ursol:Active("position") and now - Ursol.lastPosPoll >= (tonumber(Ursol:Get("positionInterval")) or 1) then
+    if inCombat and cfg.position and now - Ursol.lastPosPoll >= cfg.positionInterval then
         Ursol.lastPosPoll = now
         Ursol:PollPositions()
     end
@@ -846,22 +1021,32 @@ Ursol.frame:SetScript("OnUpdate", function()
         Ursol.lastMarkPoll = now
         Ursol:ScanMarks()
     end
-    if inCombat and Ursol:Active("marks") and now - Ursol.lastMarkPoll >= 5 then
+    -- (the scans above may have dropped the cache: settings are read again)
+    cfg = Ursol:Cfg()
+    if inCombat and cfg.marks and now - Ursol.lastMarkPoll >= 5 then
         Ursol.lastMarkPoll = now
         Ursol:ScanMarks()
     end
 
-    if inCombat and Ursol:Active("threat") and Ursol:ThreatQueryActive()
-        and now - Ursol.lastQuery >= math.max(0.3, tonumber(Ursol:Get("threatInterval")) or 1) then
+    cfg = Ursol:Cfg()
+    if inCombat and cfg.threat and Ursol:ThreatQueryActive()
+        and now - Ursol.lastQuery >= cfg.threatInterval then
         Ursol.lastQuery = now
         Ursol:QueryThreat()
     end
 
-    if Ursol:Active("unitState") then
+    if Ursol:Cfg().unitState then
+        Ursol.freshDirty = nil
         Ursol:FlushDirty()
-    else
+    elseif Ursol.dirty ~= Ursol.freshDirty then
+        -- PERF: the original replaced the table on every frame while UNIT_STATE
+        -- is off; nothing is added to it meanwhile, so one fresh table is enough
+        -- (a fresh table keeps the same pairs() order as before once it is on again)
         Ursol.dirty = {}
+        Ursol.freshDirty = Ursol.dirty
     end
+
+    UpdateNextDue(now, inCombat, Ursol:Cfg())
 end)
 
 -- New events (registered by ChronicleLog:Enable with the rest), only those the
