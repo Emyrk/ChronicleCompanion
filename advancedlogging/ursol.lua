@@ -128,13 +128,18 @@ end
 -- PERF (local change): unit tokens are built once; GroupTokens() returns a shared
 -- list (read-only for callers) rebuilt only when the group size changes.
 local RAID_TOKENS, RAID_TARGET_TOKENS = {}, {}
+local PET_TOKENS = { player = "pet" }
 for i = 1, 40 do
     RAID_TOKENS[i] = "raid" .. i
+    PET_TOKENS[RAID_TOKENS[i]] = "raidpet" .. i
     RAID_TARGET_TOKENS["raid" .. i] = "raid" .. i .. "target"
 end
 local PARTY_TOKENS = { "party1", "party2", "party3", "party4" }
 RAID_TARGET_TOKENS["player"] = "playertarget"
-for i = 1, 4 do RAID_TARGET_TOKENS["party" .. i] = "party" .. i .. "target" end
+for i = 1, 4 do
+    RAID_TARGET_TOKENS["party" .. i] = "party" .. i .. "target"
+    PET_TOKENS["party" .. i] = "partypet" .. i
+end
 local groupTokens, groupTokensKey = {}, nil
 
 local function GroupTokens()
@@ -608,6 +613,12 @@ function Ursol:PollPositions()
     for i = 1, table.getn(tokens) do
         local guid = GuidOf(tokens[i])
         if guid then self:MarkDirty(guid, tokens[i]) end
+        -- Resolve pets each poll: summons can change without a roster change.
+        -- In raids our pet is already covered by raidpetN. The GUID-keyed dirty
+        -- queue also coalesces aliases before taking any snapshots.
+        local pet = PET_TOKENS[tokens[i]]
+        local petGuid = pet and GuidOf(pet)
+        if petGuid then self:MarkDirty(petGuid, pet) end
     end
     local count = 0
     for guid in pairs(self.hostiles) do
