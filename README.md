@@ -82,6 +82,7 @@ not implemented v1 features.
 | `/chron delete`     | Delete existing logs        |
 | `/chron save`       | Save logs to disk           |
 | `/chronicle upload` | Confirm archive and upload via Sidekick |
+| `/chronicle threatdebug [probe\|stop]` | Opt-in [raw addon-message diagnostics](THREAT_DEBUG.md), includes private/unrelated payloads |
 
 You can also use `/chron` as a shorthand for `/chronicle`.
 
