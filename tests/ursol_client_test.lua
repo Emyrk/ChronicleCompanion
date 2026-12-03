@@ -117,6 +117,83 @@ assert(ChronicleUrsol.positionApi == "superwow", "three-value UnitPosition must 
 x, y, z, mapId = ChronicleUrsol:Position("player")
 assert(x == 5 and y == 6 and z == 7 and mapId == nil, "SuperWoW positions must keep their coordinate order")
 
+-- Position polling includes healthy pets without waiting for health events.
+local raidCount, partyCount = 0, 0
+GetNumRaidMembers = function() return raidCount end
+GetNumPartyMembers = function() return partyCount end
+local playerGuid = "0x0000000000000001"
+local petGuid = "0xF140000000000001"
+local units = { player = playerGuid, pet = petGuid }
+local lookups, positionCalls, stateWrites = 0, 0, {}
+GetUnitGUID = function(unit)
+    lookups = lookups + 1
+    return units[unit]
+end
+local petX = 10
+UnitPosition = function(unit)
+    positionCalls = positionCalls + 1
+    return petX, 20, 30
+end
+function ChronicleLog:Write10(event, guid, hp, maxHp, power, maxPower, powerType, map, x, y, z)
+    assert(event == "UNIT_STATE")
+    stateWrites[guid] = (stateWrites[guid] or 0) + 1
+end
+local function Poll()
+    ChronicleUrsol:PollPositions()
+    ChronicleUrsol:FlushDirty()
+end
+Poll()
+assert(stateWrites[petGuid] == 1, "healthy stationary pet needs an initial position")
+Poll()
+assert(stateWrites[petGuid] == 1, "unchanged pet must not emit duplicate state")
+petX = petX + 0.2
+Poll()
+assert(stateWrites[petGuid] == 1, "sub-threshold pet movement must not emit state")
+petX = petX + 1
+Poll()
+assert(stateWrites[petGuid] == 2, "pet movement must emit state without health events")
+
+units.pet = nil
+positionCalls = 0
+Poll()
+assert(positionCalls == 1, "missing pets must not take snapshots")
+local replacement = "0xF140000000000002"
+units.pet = replacement
+Poll()
+assert(stateWrites[replacement] == 1, "resummon must resolve a new GUID at unchanged roster size")
+
+partyCount = 4
+for i = 1, 4 do
+    units["party" .. i] = "0x000000000000000" .. (i + 1)
+    units["partypet" .. i] = "0xF14000000000000" .. (i + 2)
+end
+Poll()
+for i = 1, 4 do
+    assert(stateWrites[units["partypet" .. i]] == 1, "party pets must be sampled")
+end
+
+raidCount = 40
+for i = 1, 40 do
+    units["raid" .. i] = string.format("0x000000000000%04X", i)
+    units["raidpet" .. i] = string.format("0xF14000000000%04X", i + 1)
+end
+-- Our own pet is represented by raidpet1, not polled again via pet.
+ChronicleUrsol.lastData = {}
+stateWrites = {}
+lookups, positionCalls = 0, 0
+Poll()
+assert(lookups == 80, "full raid poll must stay bounded to 40 players and 40 pets")
+assert(positionCalls == 80, "full raid must snapshot each player and pet once")
+assert(stateWrites[replacement] == 1, "own raid pet must not be duplicated")
+units.raidpet2 = units.raidpet1
+positionCalls = 0
+Poll()
+assert(positionCalls == 79, "aliased pet GUIDs must share one snapshot")
+raidCount, partyCount = 0, 0
+lookups = 0
+Poll()
+assert(lookups == 2, "leaving the group must drop stale group pet tokens")
+
 UnitPosition = nil
 ChronicleUrsol:DetectCaps()
 assert(ChronicleUrsol.caps.position == false, "positions must be unavailable without ClassicAPI or SuperWoW")
