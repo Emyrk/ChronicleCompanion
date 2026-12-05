@@ -140,6 +140,14 @@ decimal: the server sends `100.000000`). `source`:
 
 The same table received twice within 1.5 s is written once.
 
+In Hapto's 2026-11-19 Blackwing Lair logs, the server returned at most
+10 players per table regardless of the requested `limit`: the 9 highest
+threats plus the requester. Smaller requests from TWThreat and
+pfUI-ThreatPlates can also produce shorter tables. Increasing the requested
+limit does not guarantee a full raid table; other players' logs can supply
+entries missing from your own. This cap is an observation from those logs,
+not a guarantee for every server implementation.
+
 ### THREAT_TANK
 `ts|THREAT_TANK|source|list`
 
@@ -167,7 +175,7 @@ command: `/chronicle ursol` lists the settings, `/chronicle ursol <setting>
 | positionMinMove | 0.5 | yards a unit must move before a position change alone writes a line |
 | threatQuery | auto | `auto`: ask the server only if TWThreat and pfUI-ThreatPlates are absent, and stop after 10 requests without any answer (server without the threat API; an answer, even relayed by the group, turns them back on); `on`: always ask; `off`: only listen |
 | threatInterval | 1 | seconds between threat requests |
-| threatLimit | 10 | players per threat table requested |
+| threatLimit | 10 | players per threat table requested (the observed server cap is 10, see THREAT) |
 
 ## Limits
 
